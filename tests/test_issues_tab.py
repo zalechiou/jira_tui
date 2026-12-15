@@ -1,6 +1,8 @@
 import os
 import unittest
 from datetime import date
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from rich.style import Style
 from textual.widgets import TabbedContent
@@ -12,8 +14,11 @@ from jira_tui.screens.date_picker import shift_month
 from jira_tui.screens.epic_select import EpicSelectScreen
 from jira_tui.screens.help import HelpScreen
 from jira_tui.screens.help import ordered_sections
+from jira_tui.screens.spent_time import SpentTimeModal
 from jira_tui.tabs.my_issues import MyIssuesTab
 from jira_tui.widgets.tree import JiraTree
+from jira_tui.worklog import parse_duration
+from jira_tui.worklog import spent_time_started
 from test_worklog_tab import FakeJiraClient
 from test_worklog_tab import WorklogTestApp
 
@@ -74,6 +79,50 @@ class ShiftMonthTests(unittest.TestCase):
         self.assertEqual(date(2025, 12, 15), shift_month(date(2026, 12, 15), -12))
 
 
+class ParseDurationTests(unittest.TestCase):
+    def test_parses_units_with_eight_hour_days(self) -> None:
+        self.assertEqual(30 * 60, parse_duration('30m'))
+        self.assertEqual(2 * 3600, parse_duration('2h'))
+        self.assertEqual(8 * 3600, parse_duration('1d'))
+        self.assertEqual(8 * 3600 + 2 * 3600 + 30 * 60, parse_duration('1d 2h 30m'))
+        self.assertEqual(90 * 60, parse_duration('1H30M'))
+
+    def test_parses_decimals_and_bare_numbers_as_hours(self) -> None:
+        self.assertEqual(90 * 60, parse_duration('1.5h'))
+        self.assertEqual(2 * 3600, parse_duration('2'))
+        self.assertEqual(15 * 60, parse_duration('0.25'))
+
+    def test_rejects_invalid_or_non_positive_input(self) -> None:
+        for value in ('', '  ', 'abc', '1x', '1h junk', 'h', '0', '0m', '-1h'):
+            with self.subTest(value=value):
+                self.assertIsNone(parse_duration(value))
+
+
+class SpentTimeStartedTests(unittest.TestCase):
+    TZ = ZoneInfo('Asia/Taipei')
+
+    def test_today_starts_duration_before_now(self) -> None:
+        now = datetime(2026, 12, 15, 14, 30, 45, tzinfo=self.TZ)
+        self.assertEqual(
+            datetime(2026, 12, 15, 13, 0, tzinfo=self.TZ),
+            spent_time_started(date(2026, 12, 15), 90 * 60, now),
+        )
+
+    def test_today_never_starts_before_midnight(self) -> None:
+        now = datetime(2026, 12, 15, 1, 0, tzinfo=self.TZ)
+        self.assertEqual(
+            datetime(2026, 12, 15, 0, 0, tzinfo=self.TZ),
+            spent_time_started(date(2026, 12, 15), 3 * 3600, now),
+        )
+
+    def test_earlier_day_starts_at_nine(self) -> None:
+        now = datetime(2026, 12, 15, 14, 30, tzinfo=self.TZ)
+        self.assertEqual(
+            datetime(2026, 12, 12, 9, 0, tzinfo=self.TZ),
+            spent_time_started(date(2026, 12, 12), 3600, now),
+        )
+
+
 class HelpSectionTests(unittest.TestCase):
     def test_active_tab_sections_come_first(self) -> None:
         sections = ordered_sections('epic-tab')
@@ -121,7 +170,7 @@ class IssuesTabTests(unittest.IsolatedAsyncioTestCase):
 
     def test_footer_only_shows_a_few_common_keys(self) -> None:
         shown = [b.key for b in JiraDashboard.BINDINGS if b.show]
-        self.assertEqual(['S', 'D', 'T', 'r', 'question_mark', 'q'], shown)
+        self.assertEqual(['S', 'D', 'T', 'W', 'r', 'question_mark', 'q'], shown)
 
     async def test_due_date_is_edited_through_calendar_dialog(self) -> None:
         async with self.app.run_test(size=(160, 40)) as pilot:
@@ -339,6 +388,70 @@ class IssuesTabTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual([('PROJ-1', {'parent': None})], self.client.updated_issues)
             self.assertNotIn('PROJ-92', self._row(tree, 'PROJ-1'))
+
+    async def test_spent_time_dialog_logs_work_and_updates_parents_in_place(self) -> None:
+        story = make_issue('PROJ-1', 'Alpha', epic_key='PROJ-90', epic_summary='Platform')
+        story.fields.time_spent = 1800
+        story.fields.aggregate_time_spent = 1800
+        epic = make_issue('PROJ-90', 'Platform', issue_type='Epic')
+        epic.fields.aggregate_time_spent = 3600
+        async with self.app.run_test(size=(160, 40)) as pilot:
+            tree = await self._load(pilot, [story, epic])
+            node = self._node(tree, 'PROJ-1')
+            tree.move_cursor(node)
+            await pilot.pause()
+
+            await pilot.press('W')
+            await pilot.pause()
+            self.assertIsInstance(self.app.screen, SpentTimeModal)
+            await pilot.press(*'1h30m', 'tab', 'tab')
+            await pilot.press(*'review', 'enter')
+            await self._settle(pilot)
+
+            self.assertNotIsInstance(self.app.screen, SpentTimeModal)
+            self.assertEqual(1, len(self.client.added_worklogs))
+            added = self.client.added_worklogs[0]
+            self.assertEqual('PROJ-1', added['issue_key'])
+            self.assertEqual(5400, added['time_spent_seconds'])
+            self.assertEqual('review', added['comment_text'])
+            self.assertIsNotNone(added['started'].tzinfo)
+
+            self.assertEqual(1800 + 5400, story.fields.time_spent)
+            self.assertEqual(1800 + 5400, story.fields.aggregate_time_spent)
+            self.assertEqual(3600 + 5400, epic.fields.aggregate_time_spent)
+            # 沒有重新載入：游標還在原本的節點上
+            self.assertIs(node, tree.cursor_node)
+
+    async def test_spent_time_dialog_rejects_bad_input_and_failure_keeps_numbers(self) -> None:
+        story = make_issue('PROJ-1', 'Alpha')
+        async with self.app.run_test(size=(160, 40)) as pilot:
+            tree = await self._load(pilot, [story])
+            tree.move_cursor(self._node(tree, 'PROJ-1'))
+            await pilot.pause()
+
+            await pilot.press('W')
+            await pilot.pause()
+            await pilot.press(*'abc', 'enter')
+            await self._settle(pilot)
+            self.assertIsInstance(self.app.screen, SpentTimeModal)  # 格式錯誤，對話框還在
+            self.assertEqual([], self.client.added_worklogs)
+
+            # 未來的日期不能填
+            from textual.widgets import Input
+            self.app.screen.query_one('#spent-time-input', Input).value = '1h'
+            self.app.screen.query_one('#spent-date-input', Input).value = '2999-01-01'
+            await pilot.press('enter')
+            await self._settle(pilot)
+            self.assertIsInstance(self.app.screen, SpentTimeModal)
+
+            # API 失敗時本地數字不變
+            self.client.fail_add_worklog = True
+            self.app.screen.query_one('#spent-date-input', Input).value = '2020-01-02'
+            await pilot.press('enter')
+            await self._settle(pilot)
+            self.assertNotIsInstance(self.app.screen, SpentTimeModal)
+            self.assertIsNone(story.fields.time_spent)
+            self.assertIsNone(story.fields.aggregate_time_spent)
 
     async def test_question_mark_opens_help_for_active_tab(self) -> None:
         async with self.app.run_test(size=(160, 40)) as pilot:

@@ -32,6 +32,7 @@ class JiraDashboard(App):
         Binding('S', 'edit_start_date', '設定 Start'),
         Binding('D', 'edit_due_date', '設定 Due'),
         Binding('T', 'edit_status', '變更 Status'),
+        Binding('W', 'log_spent_time', '填 Spent Time'),
         Binding('r', 'refresh', '重新整理'),
         Binding('question_mark', 'show_help', '快捷鍵說明', key_display='?'),
         Binding('q', 'quit', '離開'),
@@ -71,6 +72,7 @@ class JiraDashboard(App):
         'move_mark',
         'edit_status',
         'edit_epic',
+        'log_spent_time',
         'add_worklog',
     }
     _WORKLOG_TAB_ACTIONS = {
@@ -314,6 +316,49 @@ class JiraDashboard(App):
         except Exception as e:
             self.call_from_thread(self.notify, f'設定 Epic 失敗: {e}', severity='error')
 
+    @on(JiraTree.LogIssueSpentTime)
+    def handle_log_issue_spent_time(self, event: JiraTree.LogIssueSpentTime) -> None:
+        """處理填寫 Spent Time 請求"""
+        self._do_log_issue_spent_time(
+            event.issue_key,
+            event.started,
+            event.time_spent_seconds,
+            event.comment_text,
+        )
+
+    @work(thread=True)
+    def _do_log_issue_spent_time(
+        self,
+        issue_key: str,
+        started: datetime,
+        time_spent_seconds: int,
+        comment_text: str,
+    ) -> None:
+        """背景新增 worklog"""
+        try:
+            client = self._get_jira_client()
+            client.add_issue_worklog(
+                issue_key,
+                started=started,
+                time_spent_seconds=time_spent_seconds,
+                comment_text=comment_text,
+            )
+            self.call_from_thread(self._after_spent_time_logged, issue_key, time_spent_seconds)
+        except Exception as e:
+            self.call_from_thread(self.notify, f'{issue_key} 填寫 Spent Time 失敗: {e}', severity='error')
+
+    def _after_spent_time_logged(self, issue_key: str, time_spent_seconds: int) -> None:
+        """Spent Time 填寫成功：就地更新樹上的數字，不重新載入以保留游標位置"""
+        from .worklog import format_duration_label
+
+        for tree in self.query(JiraTree):
+            tree.apply_spent_time(issue_key, time_spent_seconds)
+        self.notify(f'{issue_key} 已記錄 {format_duration_label(time_spent_seconds)}', timeout=2)
+        try:
+            self.query_one(WorklogTab).refresh_day()
+        except Exception:
+            pass
+
     @on(JiraTree.AddIssueWorklog)
     def handle_add_issue_worklog(self, event: JiraTree.AddIssueWorklog) -> None:
         self._do_add_issue_worklog(
@@ -500,6 +545,14 @@ class JiraDashboard(App):
 
         for tree in self.query(JiraTree):
             tree.action_edit_epic()
+
+    def action_log_spent_time(self) -> None:
+        """填寫 Spent Time"""
+        if self.query_one(TabbedContent).active != 'my-issues-tab':
+            return
+
+        for tree in self.query(JiraTree):
+            tree.action_log_spent_time()
 
     def action_add_worklog(self) -> None:
         """在 Issues 樹上對目前選取的 subtask 新增 worklog。"""

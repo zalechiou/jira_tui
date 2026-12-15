@@ -1,5 +1,6 @@
 """Worklog domain helpers."""
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
@@ -228,3 +229,45 @@ def extract_comment_text(comment: dict | None) -> str:
             if text:
                 parts.append(str(text))
     return ''.join(parts)
+
+
+_DURATION_PATTERN = re.compile(r'(\d+(?:\.\d+)?)([dhm])')
+
+
+def parse_duration(value: str) -> int | None:
+    """Parse a duration like '1d 2h 30m' or '1.5h' into seconds (1d = 8h).
+
+    A bare number is taken as hours. Returns None when the text is not a
+    positive duration, including when it has anything besides d/h/m parts.
+    """
+    text = value.lower().replace(' ', '')
+    if not text:
+        return None
+    try:
+        seconds = float(text) * 3600
+    except ValueError:
+        if not re.fullmatch(rf'(?:{_DURATION_PATTERN.pattern})+', text):
+            return None
+        unit_seconds = {'d': 8 * 3600, 'h': 3600, 'm': 60}
+        seconds = sum(float(number) * unit_seconds[unit] for number, unit in _DURATION_PATTERN.findall(text))
+    # Jira 的 worklog 以分鐘為最小單位
+    minutes = round(seconds / 60)
+    return minutes * 60 if minutes > 0 else None
+
+
+# 補填過去日期的 Spent Time 時，worklog 的開始時間（與時間格的 DAY_START_HOUR 無關）
+SPENT_TIME_START_HOUR = 9
+
+
+def spent_time_started(day: date, time_spent_seconds: int, now: datetime) -> datetime:
+    """Pick the start time for a worklog that was entered as a bare duration.
+
+    Today: the work is assumed to have just finished, so it starts
+    `time_spent_seconds` before `now` (but not before midnight).
+    Earlier days: it starts at SPENT_TIME_START_HOUR (09:00).
+    """
+    midnight = datetime(day.year, day.month, day.day, tzinfo=now.tzinfo)
+    if day == now.date():
+        started = now.replace(second=0, microsecond=0) - timedelta(seconds=time_spent_seconds)
+        return max(started, midnight)
+    return midnight.replace(hour=SPENT_TIME_START_HOUR)
