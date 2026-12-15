@@ -1,5 +1,8 @@
 """Epic 快速設定分頁"""
 
+from datetime import date
+from datetime import datetime
+
 import httpx
 from rich.text import Text
 from textual import work
@@ -19,12 +22,19 @@ from ..models import JiraIssue
 from ..models import JiraIssueType
 from ..models import JiraParent
 from ..models import JiraParentFields
+from ..screens.date_edit import DateEditModal
 from ..screens.epic_select import EpicSelectScreen
 from ..widgets.inputs import BlurInput
 from ..widgets.table import JqlDataTable
 from ._mixin import JiraClientMixin
 
 DEFAULT_JQL = 'assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC'
+
+# Epic 可編輯的日期欄位：field -> (顯示名稱, Jira API 欄位, model 屬性)
+EPIC_DATE_FIELDS: dict[str, tuple[str, str, str]] = {
+    'start': ('Start Date', 'customfield_10015', 'start_date'),
+    'due': ('Due Date', 'duedate', 'duedate'),
+}
 
 # 一次最多載入的卡片數，避免自訂 JQL 撈回整個站台
 MAX_ISSUES = 1000
@@ -54,6 +64,8 @@ class EpicTab(JiraClientMixin, Vertical):
 
     BINDINGS = [
         Binding('e', 'edit_epic', '設定 Epic'),
+        Binding('S', 'edit_epic_date("start")', '編輯 Epic Start'),
+        Binding('D', 'edit_epic_date("due")', '編輯 Epic Due'),
         Binding('space', 'toggle_mark', '標記'),
         Binding('a', 'toggle_mark_all', '全選/取消'),
         Binding('n', 'toggle_no_epic', '只顯示無 Epic'),
@@ -70,6 +82,8 @@ class EpicTab(JiraClientMixin, Vertical):
         self._loaded = False
         self._loading = False
         self._epics_cache: dict[str, list[JiraIssue]] = {}  # project_key -> epics
+        # epic_key -> {'start': ..., 'due': ...}（不在裡面表示還不知道）
+        self._epic_dates: dict[str, dict[str, date | None]] = {}
 
     def compose(self) -> ComposeResult:
         with Horizontal(id='epic-jql-bar'):
@@ -87,6 +101,8 @@ class EpicTab(JiraClientMixin, Vertical):
         table.add_column('Type', key='type')
         table.add_column('Status', key='status')
         table.add_column('Epic', key='epic')
+        table.add_column('Epic Start', key='epic_start')
+        table.add_column('Epic Due', key='epic_due')
         table.add_column('Summary', key='summary')
 
     def on_show(self) -> None:
@@ -150,13 +166,36 @@ class EpicTab(JiraClientMixin, Vertical):
             )
         except httpx.RequestError as e:
             self.app.call_from_thread(self.app.notify, f'搜尋錯誤: {e}', severity='error')
-        self.app.call_from_thread(self._on_search_complete, issues, truncated)
+        # 搜尋結果的 parent 不帶 start / due date，另外查一次
+        epic_keys = sorted({i.fields.parent.key for i in issues if i.fields.parent})
+        epics = self._fetch_issues_by_key(client, epic_keys)
+        self.app.call_from_thread(self._on_search_complete, issues, truncated, epics)
 
-    def _on_search_complete(self, issues: list[JiraIssue], truncated: bool) -> None:
+    def _fetch_issues_by_key(self, client: JiraClient, keys: list[str]) -> list[JiraIssue]:
+        """依 key 批次查 issue；失敗時回傳已查到的部分（日期會顯示為未知）"""
+        found: list[JiraIssue] = []
+        try:
+            for start in range(0, len(keys), 100):
+                chunk = ', '.join(keys[start:start + 100])
+                found.extend(client.search_jql(f'key in ({chunk})').issues)
+        except (httpx.HTTPStatusError, httpx.RequestError):
+            pass
+        return found
+
+    def _remember_epic_dates(self, epics: list[JiraIssue]) -> None:
+        for epic in epics:
+            dates: dict[str, date | None] = {}
+            for field, (_, _, attr) in EPIC_DATE_FIELDS.items():
+                value = getattr(epic.fields, attr)
+                dates[field] = value.date() if value else None
+            self._epic_dates[epic.key] = dates
+
+    def _on_search_complete(self, issues: list[JiraIssue], truncated: bool, epics: list[JiraIssue]) -> None:
         """搜尋完成"""
         self._loading = False
         self._loaded = True
         self._truncated = truncated
+        self._remember_epic_dates(epics)
         # 只有標準層級的卡（Story/Task/Bug...）可以掛 Epic；Epic 本身與 Sub-task 不行
         self._issues = sorted(
             (
@@ -191,6 +230,18 @@ class EpicTab(JiraClientMixin, Vertical):
         summary = parent.fields.summary if parent.fields else ''
         return Text(f'{parent.key} {summary}'.strip())
 
+    def _epic_date_cell(self, issue: JiraIssue, field: str) -> Text:
+        parent = issue.fields.parent
+        if parent is None:
+            return Text('')
+        if parent.key not in self._epic_dates:
+            return Text('?', style='dim')
+        value = self._epic_dates[parent.key][field]
+        if value is None:
+            return Text('未設定', style='bold red')
+        overdue = field == 'due' and value < date.today()
+        return Text(value.isoformat(), style='red' if overdue else '')
+
     def _render_table(self) -> None:
         """重繪整張表格（保留游標位置）"""
         table = self.query_one('#epic-table', DataTable)
@@ -204,6 +255,8 @@ class EpicTab(JiraClientMixin, Vertical):
                 fields.issuetype.name if fields.issuetype else '',
                 fields.status.name if fields.status else '',
                 self._epic_cell(issue),
+                self._epic_date_cell(issue, 'start'),
+                self._epic_date_cell(issue, 'due'),
                 fields.summary,
                 key=issue.key,
             )
@@ -316,6 +369,8 @@ class EpicTab(JiraClientMixin, Vertical):
 
     def _on_epics_loaded(self, epics_by_project: dict[str, list[JiraIssue]], target_keys: list[str]) -> None:
         self._epics_cache.update(epics_by_project)
+        for epics in epics_by_project.values():
+            self._remember_epic_dates(epics)
         self._show_epic_select(target_keys)
 
     def _show_epic_select(self, target_keys: list[str]) -> None:
@@ -416,3 +471,86 @@ class EpicTab(JiraClientMixin, Vertical):
                 self.app.notify(f'{target} 的 Epic 已清除', timeout=2)
         if failures:
             self.app.notify('更新失敗:\n' + '\n'.join(failures), severity='error', timeout=10)
+
+    # === Epic Start / Due Date ===
+
+    def action_edit_epic_date(self, field: str) -> None:
+        """編輯游標所在卡片的 Epic 的 Start / Due Date"""
+        if self._loading:
+            return
+        issue = self._cursor_issue()
+        if issue is None:
+            return
+        parent = issue.fields.parent
+        if parent is None:
+            self.app.notify(f'{issue.key} 還沒有 Epic，請先按 e 設定', severity='warning', timeout=3)
+            return
+
+        epic_key = parent.key
+        label, _, _ = EPIC_DATE_FIELDS[field]
+        known = epic_key in self._epic_dates
+        current = self._epic_dates[epic_key][field] if known else None
+
+        def on_edited(result: str | None) -> None:
+            if result is None:
+                return  # 取消
+            new_value = datetime.strptime(result, '%Y-%m-%d').date() if result else None  # noqa: DTZ007
+            if known and new_value == current:
+                self.app.notify(f'{label} 沒有變更', timeout=2)
+                return
+            # Start 不能晚於 Due
+            dates = {**self._epic_dates.get(epic_key, {}), field: new_value}
+            start, due = dates.get('start'), dates.get('due')
+            if start and due and start > due:
+                self.app.notify(
+                    f'Start Date ({start.isoformat()}) 不能晚於 Due Date ({due.isoformat()})',
+                    severity='error',
+                )
+                return
+            client = self._get_jira_client()
+            if not client:
+                return
+            self._do_set_epic_date(client, epic_key, field, new_value)
+
+        self.app.push_screen(
+            DateEditModal(
+                issue_key=f'Epic {epic_key}',
+                field_name=f'{field}_date',
+                field_label=label,
+                current_value=datetime(current.year, current.month, current.day) if current else None,
+            ),
+            on_edited,
+        )
+
+    @work(thread=True)
+    def _do_set_epic_date(self, client: JiraClient, epic_key: str, field: str, value: date | None) -> None:
+        """背景更新 Epic 的 Start / Due Date"""
+        _, api_field, _ = EPIC_DATE_FIELDS[field]
+        try:
+            client.update_issue(epic_key, {api_field: value.isoformat() if value else None})
+        except httpx.HTTPStatusError as e:
+            self.app.call_from_thread(
+                self.app.notify,
+                f'{epic_key} 更新失敗: {_http_error_message(e)}',
+                severity='error',
+            )
+            return
+        except httpx.RequestError as e:
+            self.app.call_from_thread(self.app.notify, f'{epic_key} 更新錯誤: {e}', severity='error')
+            return
+        self.app.call_from_thread(self._on_epic_date_updated, epic_key, field, value)
+
+    def _on_epic_date_updated(self, epic_key: str, field: str, value: date | None) -> None:
+        """Epic 日期更新完成，同一個 Epic 底下的所有列一起更新"""
+        label, _, attr = EPIC_DATE_FIELDS[field]
+        self._epic_dates.setdefault(epic_key, dict.fromkeys(EPIC_DATE_FIELDS))[field] = value
+        # 讓 Epic 選單的快取也拿到新日期，之後重新記錄時才不會被舊值蓋回去
+        for epics in self._epics_cache.values():
+            for epic in epics:
+                if epic.key == epic_key:
+                    setattr(epic.fields, attr, datetime(value.year, value.month, value.day) if value else None)
+        self._render_table()
+        if value:
+            self.app.notify(f'{epic_key} {label} 已更新為 {value.isoformat()}', timeout=2)
+        else:
+            self.app.notify(f'{epic_key} {label} 已清除', timeout=2)
