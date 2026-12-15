@@ -285,6 +285,22 @@ class JiraTree(Tree[JiraNodeData]):
             self.epic_key = epic_key  # None 表示清除
             super().__init__()
 
+    class LogIssueSpentTime(Message):
+        """請求替 issue 填寫 Spent Time（新增一筆 worklog）的 Message"""
+
+        def __init__(
+            self,
+            issue_key: str,
+            started: datetime,
+            time_spent_seconds: int,
+            comment_text: str,
+        ):
+            self.issue_key = issue_key
+            self.started = started
+            self.time_spent_seconds = time_spent_seconds
+            self.comment_text = comment_text
+            super().__init__()
+
     class AddIssueWorklog(Message):
         """請求新增 issue worklog。"""
 
@@ -1150,6 +1166,68 @@ class JiraTree(Tree[JiraNodeData]):
             ),
             on_selected,
         )
+
+    # === Spent Time 填寫功能 ===
+
+    def action_log_spent_time(self) -> None:
+        """替游標所在的 Issue 填寫 Spent Time"""
+        if self.cursor_node is None:
+            return
+        data = self.cursor_node.data
+        if data is None or data.issue is None:
+            return
+        if data.node_type not in (JiraNodeType.ISSUE, JiraNodeType.EXTERNAL_EPIC):
+            return
+        issue = data.issue
+
+        from ..screens.spent_time import SpentTimeModal
+        from ..screens.spent_time import SpentTimeResult
+
+        myself = getattr(self.app, 'myself', None)
+        timezone = resolve_timezone(myself.get('timeZone') if isinstance(myself, dict) else None)
+
+        def on_complete(result: SpentTimeResult | None) -> None:
+            if result is None:
+                return  # 取消
+            # 本地的時間等 API 成功後才由 apply_spent_time 更新
+            self.post_message(self.LogIssueSpentTime(
+                issue.key,
+                result.started,
+                result.time_spent_seconds,
+                result.comment_text,
+            ))
+
+        self.app.push_screen(
+            SpentTimeModal(
+                issue_key=issue.key,
+                issue_summary=issue.fields.summary,
+                current_seconds=issue.fields.time_spent,
+                timezone=timezone,
+            ),
+            on_complete,
+        )
+
+    def apply_spent_time(self, issue_key: str, seconds: int) -> None:
+        """worklog 新增成功後更新本地的 Spent Time（由 App 呼叫）
+
+        A/Spent 是含子任務的加總，所以這張卡與它往上的每一層 parent 都要加。
+        """
+        issues: dict[str, JiraIssue] = dict(self._epics)
+        for node in self._tree_nodes.values():
+            if node.data is not None and node.data.issue is not None:
+                issues[node.data.issue.key] = node.data.issue
+
+        issue = issues.get(issue_key)
+        if issue is None:
+            return
+        issue.fields.time_spent = (issue.fields.time_spent or 0) + seconds
+        seen: set[str] = set()
+        while issue is not None and issue.key not in seen:
+            seen.add(issue.key)
+            fields = issue.fields
+            fields.aggregate_time_spent = (fields.aggregate_time_spent or 0) + seconds
+            issue = issues.get(fields.parent.key) if fields.parent else None
+        self._invalidate()
 
     def action_add_worklog(self) -> None:
         """在 subtask 節點上開啟 quick add worklog modal。"""

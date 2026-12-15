@@ -88,9 +88,12 @@ uv run -m jira_tui
 | `P` | 編輯 Story Points |
 | `E` | 編輯 Time Estimate |
 | `T` | 變更 Status |
+| `W` | 填寫 Spent Time（花費時間、日期、說明），新增一筆 worklog |
 | `G` | 開啟 Epic 選單（顯示 Epic key 與標題），設定或清除 Epic |
 | `m` | 移動/重新排序 Issue |
 | `l` | 替 Sub-task 新增 worklog |
+
+`W` 的花費時間格式為 `Xd Xh Xm`（`1d` = 8h，可用小數如 `1.5h`，純數字視為小時）。日期是今天時，worklog 的開始時間為「現在往前推花費時間」；填過去的日期則從當天 09:00 起算。填寫後 A/Spent 會就地更新（含往上各層 parent），不會重新載入整棵樹。
 
 **月曆對話框**
 
