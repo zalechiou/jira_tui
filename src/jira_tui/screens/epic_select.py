@@ -10,6 +10,12 @@ from textual.widgets.option_list import Option
 
 from ..models import JiraIssue
 
+def issue_key_sort_key(issue: JiraIssue) -> tuple[str, int]:
+    """Issue key 的自然排序（先專案，再依編號數值），避免 DP-10 排在 DP-9 前面"""
+    project, _, number = issue.key.rpartition('-')
+    return (project, int(number)) if number.isdigit() else (issue.key, 0)
+
+
 # 清除 Epic 的選項 id
 NO_EPIC_OPTION_ID = '__no_epic__'
 
@@ -73,7 +79,7 @@ class EpicSelectScreen(ModalScreen[tuple[str | None, str] | None]):
     ):
         super().__init__()
         self._title = title
-        self._epics = epics
+        self._epics = sorted(epics, key=issue_key_sort_key)
         self._current_epic_key = current_epic_key
 
     def compose(self) -> ComposeResult:

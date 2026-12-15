@@ -1,6 +1,7 @@
 """JiraTree Widget"""
 
 from dataclasses import dataclass
+from datetime import date
 from datetime import datetime
 from enum import Enum
 from enum import auto
@@ -12,16 +13,19 @@ from textual.message import Message
 from textual.widgets import Tree
 from textual.widgets.tree import TreeNode
 
-from ..controllers.date_edit import DateEditController
 from ..controllers.move import MoveController
 from ..models import JiraIssue
+from ..models import JiraIssueType
+from ..models import JiraParent
+from ..models import JiraParentFields
 from ..models import JiraSprint
+from ..screens.date_picker import DatePickerModal
+from ..screens.date_picker import DatePickerResult
 from ..screens.worklog_editor import WorklogDeleteResult
 from ..screens.worklog_editor import WorklogEditorModal
 from ..screens.worklog_editor import WorklogEditorResult
 from ..renderers.issue_row import IssueRowRenderer
 from ..renderers.layout import TreeLayout
-from ..renderers.timeline import TimelineRenderer
 from ..worklog import collect_day_worklog_entries
 from ..worklog import resolve_timezone
 
@@ -205,7 +209,7 @@ class JiraTree(Tree[JiraNodeData]):
     BINDINGS = [
         Binding('space', 'toggle_node', '展開/收合', show=False),
         Binding('ctrl+s', 'edit_dates_continuous', '連續編輯日期', show=False),
-        Binding('l', 'add_worklog', 'Add Worklog'),
+        Binding('l', 'add_worklog', 'Add Worklog', show=False),
     ]
 
     DEFAULT_CSS = """
@@ -265,6 +269,22 @@ class JiraTree(Tree[JiraNodeData]):
             self.new_status_name = new_status_name
             super().__init__()
 
+    class RequestEpics(Message):
+        """請求取得可選 Epic 列表的 Message"""
+
+        def __init__(self, issue_key: str, project_key: str):
+            self.issue_key = issue_key
+            self.project_key = project_key
+            super().__init__()
+
+    class UpdateIssueEpic(Message):
+        """請求更新 issue 所屬 Epic 的 Message"""
+
+        def __init__(self, issue_key: str, epic_key: str | None):
+            self.issue_key = issue_key
+            self.epic_key = epic_key  # None 表示清除
+            super().__init__()
+
     class AddIssueWorklog(Message):
         """請求新增 issue worklog。"""
 
@@ -286,7 +306,6 @@ class JiraTree(Tree[JiraNodeData]):
         *,
         label: str = 'Jira Issues',
         layout: TreeLayout,
-        timeline_width: int = 21,
         jira_host: str = '',
         show_root: bool = False,
         **kwargs,
@@ -296,11 +315,10 @@ class JiraTree(Tree[JiraNodeData]):
         self.guide_depth = layout.GUIDE_DEPTH
         self._layout = layout
         self._row_renderer = IssueRowRenderer(layout=layout, jira_host=jira_host)
-        self._timeline = TimelineRenderer(width=timeline_width)
-        self._scroll_offset = 0
         self._jira_host = jira_host
+        # Epic 的完整資料（key -> issue），用來在各卡片列顯示 Epic Due
+        self._epics: dict[str, JiraIssue] = {}
         # Controllers
-        self._date_edit = DateEditController(timeline=self._timeline)
         self._move = MoveController()
 
     def load_issues(
@@ -312,10 +330,16 @@ class JiraTree(Tree[JiraNodeData]):
     ) -> None:
         """載入 issues 到 tree"""
         # 重置 controllers
-        self._date_edit.cancel()
         self._move.cancel()
         self.clear()
         external_parents = external_parents or []
+
+        # 節點上的 Epic 與這裡是同一個物件，編輯 Epic 的日期後各卡片列會跟著更新
+        self._epics = {p.key: p for p in external_parents}
+        self._epics.update(
+            (i.key, i) for i in issues
+            if i.fields.issuetype and i.fields.issuetype.name == 'Epic'
+        )
 
         if group_by_project:
             # 按 project 分組
@@ -614,48 +638,25 @@ class JiraTree(Tree[JiraNodeData]):
         # ISSUE 或 EXTERNAL_EPIC 節點
         if data.issue is not None and data.node_type in (JiraNodeType.ISSUE, JiraNodeType.EXTERNAL_EPIC):
             external = data.node_type == JiraNodeType.EXTERNAL_EPIC
-            result = self._row_renderer.render_issue(
+            parent = data.issue.fields.parent
+            return self._row_renderer.render_issue(
                 data.issue,
                 style=style,
                 depth=depth,
                 is_expanded=node.is_expanded,
                 allow_expand=has_children,
                 external=external,
+                epic=self._epics.get(parent.key) if parent else None,
             )
-            # 加上 Timeline（前面加空格分隔）
-            result.append(' ', style=style)
-            # 編輯模式時顯示游標
-            if self._date_edit.is_active and self._date_edit.current_node is node:
-                timeline = self._timeline.format_with_cursor(
-                    data.issue.fields.start_date,
-                    data.issue.fields.duedate,
-                    self._scroll_offset,
-                    self._date_edit.cursor_day,
-                    self._date_edit.mode,
-                    style=style,
-                )
-            else:
-                timeline = self._timeline.format_bar(
-                    data.issue.fields.start_date,
-                    data.issue.fields.duedate,
-                    self._scroll_offset,
-                    style=style,
-                )
-            result.append_text(timeline)
-            return result
 
         # 其他節點（標題類）
-        result = self._row_renderer.render_title(
+        return self._row_renderer.render_title(
             data.title,
             style=style,
             depth=depth,
             is_expanded=node.is_expanded,
             allow_expand=has_children,
         )
-        # 加上 Timeline（只顯示 today 底色）
-        timeline = self._timeline.format_bar(None, None, self._scroll_offset)
-        result.append_text(timeline)
-        return result
 
     def _get_node_depth(self, node: TreeNode[JiraNodeData]) -> int:
         """計算節點深度（root = 0）"""
@@ -715,143 +716,119 @@ class JiraTree(Tree[JiraNodeData]):
             else:
                 node.collapse()
 
-    def update_timeline_width(self, width: int) -> None:
-        """更新 Timeline 寬度"""
-        self._timeline.width = width
-        self._invalidate()
-
-    def get_timeline_prefix_width(self) -> int:
-        """取得 timeline 欄位前的總寬度（用於 header 對齊）"""
-        return self._layout.total_fixed_width
-
-    def set_timeline_offset(self, offset: int) -> None:
-        """設定 Timeline 捲動偏移量"""
-        self._scroll_offset = offset
-        self._invalidate()
-
     async def _on_click(self, event) -> None:
         """取消滑鼠點擊行為"""
 
-    # === 日期編輯模式 ===
-
     def on_key(self, event) -> None:
-        """處理編輯模式/移動模式的按鍵"""
-        # 移動模式
-        if self._move.is_active:
-            if event.key == 'escape':
-                self._move.cancel()
-                self._invalidate()
-                self.app.notify('已取消移動', timeout=2)
-                event.stop()
-            return
-
-        # 日期編輯模式
-        if not self._date_edit.is_active:
-            return
-
-        if event.key == 'escape':
-            self._date_edit.cancel()
+        """處理移動模式的按鍵"""
+        if self._move.is_active and event.key == 'escape':
+            self._move.cancel()
             self._invalidate()
+            self.app.notify('已取消移動', timeout=2)
             event.stop()
-        elif event.key == 'left':
-            if self._date_edit.cursor_left():
-                self._invalidate()
-            event.stop()
-        elif event.key == 'right':
-            if self._date_edit.cursor_right():
-                self._invalidate()
-            event.stop()
-        elif event.key in ('x', 'delete', 'backspace'):
-            self._clear_date()
-            event.stop()
+
+    # === 日期編輯（月曆對話框）===
+
+    _DATE_EDIT_TYPES = (JiraNodeType.ISSUE, JiraNodeType.EXTERNAL_EPIC)
 
     def action_edit_start_date(self) -> None:
-        """進入編輯 Start Date 模式"""
-        if self.cursor_node is None:
-            return
-        if self._date_edit.start(
-            mode='start',
-            node=self.cursor_node,
-            scroll_offset=self._scroll_offset,
-            allowed_types=(JiraNodeType.ISSUE, JiraNodeType.EXTERNAL_EPIC),
-        ):
-            self._invalidate()
+        """用月曆對話框編輯 Start Date"""
+        if self.cursor_node is not None:
+            self._open_date_picker(self.cursor_node, 'start')
 
     def action_edit_due_date(self) -> None:
-        """進入編輯 Due Date 模式"""
-        if self.cursor_node is None:
-            return
-        if self._date_edit.start(
-            mode='due',
-            node=self.cursor_node,
-            scroll_offset=self._scroll_offset,
-            allowed_types=(JiraNodeType.ISSUE, JiraNodeType.EXTERNAL_EPIC),
-        ):
-            self._invalidate()
+        """用月曆對話框編輯 Due Date"""
+        if self.cursor_node is not None:
+            self._open_date_picker(self.cursor_node, 'due')
 
     def action_edit_dates_continuous(self) -> None:
-        """進入連續編輯日期模式（start → due → 下一個 issue）"""
-        if self.cursor_node is None:
+        """連續編輯日期（start → due → 下一個 issue）"""
+        if self.cursor_node is not None:
+            self._open_date_picker(self.cursor_node, 'start', continuous=True)
+
+    def _open_date_picker(
+        self,
+        node: TreeNode[JiraNodeData],
+        mode: str,
+        *,
+        continuous: bool = False,
+        initial: date | None = None,
+    ) -> None:
+        """開啟月曆對話框編輯節點的日期
+
+        Args:
+            node: 要編輯的節點
+            mode: 編輯的欄位 ('start' | 'due')
+            continuous: 是否為連續編輯模式
+            initial: 游標初始位置（連續模式用來延續上一步選的日期）
+        """
+        data = node.data
+        if data is None or data.issue is None or data.node_type not in self._DATE_EDIT_TYPES:
             return
-        if self._date_edit.start(
-            mode="start",
-            node=self.cursor_node,
-            scroll_offset=self._scroll_offset,
-            allowed_types=(JiraNodeType.ISSUE, JiraNodeType.EXTERNAL_EPIC),
-            continuous=True,
-        ):
+        fields = data.issue.fields
+        screen = DatePickerModal(
+            issue_key=data.issue.key,
+            summary=fields.summary,
+            field=mode,
+            start=fields.start_date.date() if fields.start_date else None,
+            due=fields.duedate.date() if fields.duedate else None,
+            initial=initial,
+        )
+
+        def on_picked(result: DatePickerResult | None) -> None:
+            self._on_date_picked(node, mode, continuous, result)
+
+        self.app.push_screen(screen, on_picked)
+
+    def _on_date_picked(
+        self,
+        node: TreeNode[JiraNodeData],
+        mode: str,
+        continuous: bool,
+        result: DatePickerResult | None,
+    ) -> None:
+        """月曆對話框關閉：更新本地資料並通知 App 呼叫 API"""
+        if result is None:
+            return  # 取消（連續模式也在此中斷）
+        data = node.data
+        if data is None or data.issue is None:
+            return
+
+        fields = data.issue.fields
+        picked = result.value
+        new_value = datetime(picked.year, picked.month, picked.day) if picked else None
+        old_value = fields.start_date if mode == 'start' else fields.duedate
+        if (old_value.date() if old_value else None) != picked:
+            if mode == 'start':
+                fields.start_date = new_value
+            else:
+                fields.duedate = new_value
             self._invalidate()
+            self.post_message(self.UpdateIssueDate(
+                data.issue.key,
+                'start_date' if mode == 'start' else 'duedate',
+                picked.isoformat() if picked else None,
+            ))
+
+        if not continuous or picked is None:
+            return  # 清除日期也會結束連續模式
+
+        if mode == 'start':
+            self._open_date_picker(node, 'due', continuous=True, initial=picked)
+            return
+        next_node = self._get_next_sibling_issue(node)
+        if next_node is None:
+            self.app.notify('已完成該 issue 下所有 tasks 的日期設定', timeout=3)
+            return
+        self.select_node(next_node)  # 移動 tree cursor
+        self._open_date_picker(next_node, 'start', continuous=True, initial=picked)
 
     def action_select_cursor(self) -> None:
-        """選擇當前節點（或確認日期編輯/移動）"""
-        if self._date_edit.is_active:
-            self._confirm_edit()
-        elif self._move.is_active:
+        """選擇當前節點（或確認移動）"""
+        if self._move.is_active:
             self._confirm_move()
         else:
             super().action_select_cursor()
-
-    def _confirm_edit(self) -> None:
-        """確認日期編輯"""
-        if self._date_edit.is_continuous:
-            self._confirm_edit_continuous()
-        else:
-            result = self._date_edit.confirm(self._scroll_offset)
-            if result:
-                issue_key, field, date_str = result
-                self._invalidate()
-                self.post_message(self.UpdateIssueDate(issue_key, field, date_str))
-
-    def _confirm_edit_continuous(self) -> None:
-        """連續模式下確認編輯"""
-        if self._date_edit.mode == "start":
-            # 確認 start date，切換到 due date
-            result = self._date_edit.confirm_and_switch_to_due(self._scroll_offset)
-            if result:
-                issue_key, field, date_str = result
-                self._invalidate()
-                self.post_message(self.UpdateIssueDate(issue_key, field, date_str))
-        else:
-            # 確認 due date，尋找下一個 sibling issue
-            next_node = self._get_next_sibling_issue(self._date_edit.current_node)
-            if next_node:
-                result = self._date_edit.confirm_and_switch_to_node(
-                    self._scroll_offset,
-                    next_node,
-                )
-                if result:
-                    issue_key, field, date_str = result
-                    self.select_node(next_node)  # 移動 tree cursor
-                    self._invalidate()
-                    self.post_message(self.UpdateIssueDate(issue_key, field, date_str))
-            else:
-                # 沒有下一個，結束連續模式
-                result = self._date_edit.confirm(self._scroll_offset)
-                if result:
-                    issue_key, field, date_str = result
-                    self._invalidate()
-                    self.post_message(self.UpdateIssueDate(issue_key, field, date_str))
-                self.app.notify("已完成該 issue 下所有 tasks 的日期設定", timeout=3)
 
     def _get_next_sibling_issue(
         self,
@@ -877,14 +854,6 @@ class JiraTree(Tree[JiraNodeData]):
                 return sibling
 
         return None
-
-    def _clear_date(self) -> None:
-        """清除日期"""
-        result = self._date_edit.clear()
-        if result:
-            issue_key, field = result
-            self._invalidate()
-            self.post_message(self.UpdateIssueDate(issue_key, field, None))
 
     # === Story Points 編輯功能 ===
 
@@ -1111,6 +1080,76 @@ class JiraTree(Tree[JiraNodeData]):
             result.transition_id,
             result.new_status_name,
         ))
+
+    # === Epic 編輯功能 ===
+
+    def action_edit_epic(self) -> None:
+        """查看 / 設定游標所在 Issue 的 Epic（請求 Epic 列表）"""
+        if self.cursor_node is None:
+            return
+        data = self.cursor_node.data
+        if data is None or data.issue is None or data.node_type != JiraNodeType.ISSUE:
+            return
+        issue = data.issue
+        issuetype = issue.fields.issuetype
+        # 只有標準層級的卡可以掛 Epic；Epic 本身與 Sub-task 不行
+        if issuetype and (issuetype.name in ('Epic', 'Sub-task', 'Subtask') or issuetype.hierarchy_level != 0):
+            self.app.notify(f'{issuetype.name} 不能設定 Epic', severity='warning', timeout=2)
+            return
+        project_key = issue.fields.project.key if issue.fields.project else ''
+        self.post_message(self.RequestEpics(issue.key, project_key))
+
+    def show_epic_modal(self, *, issue_key: str, epics: list[JiraIssue]) -> None:
+        """顯示 Epic 選擇 modal（由 App 呼叫）"""
+        if self.cursor_node is None:
+            return
+        data = self.cursor_node.data
+        # 載入 Epic 列表期間游標可能已經移走
+        if data is None or data.issue is None or data.issue.key != issue_key:
+            return
+        issue = data.issue
+        current_epic_key = issue.fields.parent.key if IssueRowRenderer.is_epic_parent(issue) else None
+
+        # 目前的 Epic 若已完成就不在候選清單裡，補進去才看得到它的標題
+        candidates = list(epics)
+        if current_epic_key and all(e.key != current_epic_key for e in candidates):
+            current = self._epics.get(current_epic_key)
+            if current is not None:
+                candidates.append(current)
+
+        from ..screens.epic_select import EpicSelectScreen
+
+        def on_selected(result: tuple[str | None, str] | None) -> None:
+            if result is None:
+                return  # 取消
+            epic_key, epic_summary = result
+            if epic_key == current_epic_key:
+                return
+            if epic_key:
+                issue.fields.parent = JiraParent(
+                    key=epic_key,
+                    fields=JiraParentFields(
+                        summary=epic_summary,
+                        issuetype=JiraIssueType(name='Epic', hierarchy_level=1),
+                    ),
+                )
+                # 記住 Epic 的完整資料，Epic Due 欄才有日期可顯示
+                for epic in candidates:
+                    if epic.key == epic_key:
+                        self._epics.setdefault(epic_key, epic)
+            else:
+                issue.fields.parent = None
+            self._invalidate()
+            self.post_message(self.UpdateIssueEpic(issue_key, epic_key))
+
+        self.app.push_screen(
+            EpicSelectScreen(
+                title=f'設定 {issue.key} 的 Epic\n{issue.fields.summary}',
+                epics=candidates,
+                current_epic_key=current_epic_key,
+            ),
+            on_selected,
+        )
 
     def action_add_worklog(self) -> None:
         """在 subtask 節點上開啟 quick add worklog modal。"""

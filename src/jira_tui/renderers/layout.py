@@ -13,6 +13,8 @@ class TreeLayout:
     SP_WIDTH = 5    # Story Points 寬度 (例如 "8.000")
     EST_WIDTH = 7   # Aggregate Time Original Estimate 寬度 (例如 "1d2h30m")
     SPENT_WIDTH = 7  # Aggregate Time Spent 寬度 (例如 "1d2h30m")
+    EPIC_DUE_WIDTH = 10  # YYYY-MM-DD 格式（Epic 的 due 常跨年，需要年份）
+    EPIC_WIDTH = 12  # 只顯示 Epic key，與 KEY_WIDTH 相同
 
     # Tree 結構常數
     MAX_DEPTH = 5
@@ -27,6 +29,7 @@ class TreeLayout:
         show_sp: bool = True,
         show_est: bool = True,
         show_spent: bool = True,
+        show_epic: bool = True,
     ):
         self._summary_width = summary_width
         self._show_status = show_status
@@ -34,6 +37,7 @@ class TreeLayout:
         self._show_sp = show_sp
         self._show_est = show_est
         self._show_spent = show_spent
+        self._show_epic = show_epic
 
     @property
     def show_status(self) -> bool:
@@ -76,6 +80,14 @@ class TreeLayout:
         self._show_spent = value
 
     @property
+    def show_epic(self) -> bool:
+        return self._show_epic
+
+    @show_epic.setter
+    def show_epic(self, value: bool) -> None:
+        self._show_epic = value
+
+    @property
     def summary_width(self) -> int:
         return self._summary_width
 
@@ -95,7 +107,7 @@ class TreeLayout:
     @property
     def fields_width(self) -> int:
         """計算欄位區塊寬度"""
-        width = 1  # space before timeline
+        width = 0
         if self._show_sp:
             width += 1 + self.SP_WIDTH
         if self._show_est:
@@ -106,10 +118,12 @@ class TreeLayout:
             width += 1 + self.STATUS_WIDTH
         if self._show_dates:
             width += 1 + self.DATE_WIDTH + 1 + self.DATE_WIDTH  # start + due
+        if self._show_epic:
+            width += 1 + self.EPIC_WIDTH + 1 + self.EPIC_DUE_WIDTH
         return width
 
-    def width_before_timeline(self, depth: int) -> int:
-        """計算 Timeline 之前的寬度（不含 guide）"""
+    def content_width(self, depth: int) -> int:
+        """計算整列內容的寬度（不含 guide）"""
         # expand + type + key + summary + depth_padding + fields
         return (
             self.EXPAND_WIDTH
@@ -121,6 +135,6 @@ class TreeLayout:
         )
 
     @property
-    def total_fixed_width(self) -> int:
-        """計算 Timeline 之前的固定寬度（含 guide，最深層 depth）"""
-        return self.max_guide_width + self.width_before_timeline(self.MAX_DEPTH)
+    def total_width(self) -> int:
+        """整列寬度（含 guide）；guide 與深度補齊互補，所以每一層都相同"""
+        return self.max_guide_width + self.content_width(self.MAX_DEPTH)

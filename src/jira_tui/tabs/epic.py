@@ -24,6 +24,7 @@ from ..models import JiraParent
 from ..models import JiraParentFields
 from ..screens.date_edit import DateEditModal
 from ..screens.epic_select import EpicSelectScreen
+from ..screens.epic_select import issue_key_sort_key
 from ..widgets.inputs import BlurInput
 from ..widgets.table import JqlDataTable
 from ._mixin import JiraClientMixin
@@ -53,12 +54,6 @@ def _http_error_message(error: httpx.HTTPStatusError) -> str:
     return f'HTTP {error.response.status_code}'
 
 
-def _issue_key_sort_key(issue: JiraIssue) -> tuple[str, int]:
-    """Issue key 的自然排序（先專案，再依編號數值），避免 DP-10 排在 DP-9 前面"""
-    project, _, number = issue.key.rpartition('-')
-    return (project, int(number)) if number.isdigit() else (issue.key, 0)
-
-
 class EpicTab(JiraClientMixin, Vertical):
     """Epic 快速設定分頁：列出卡片，快速設定/清除它們的 Epic"""
 
@@ -67,9 +62,9 @@ class EpicTab(JiraClientMixin, Vertical):
         Binding('S', 'edit_epic_date("start")', '編輯 Epic Start'),
         Binding('D', 'edit_epic_date("due")', '編輯 Epic Due'),
         Binding('space', 'toggle_mark', '標記'),
-        Binding('a', 'toggle_mark_all', '全選/取消'),
-        Binding('n', 'toggle_no_epic', '只顯示無 Epic'),
-        Binding('/', 'focus_jql', '編輯 JQL'),
+        Binding('a', 'toggle_mark_all', '全選/取消', show=False),
+        Binding('n', 'toggle_no_epic', '只顯示無 Epic', show=False),
+        Binding('/', 'focus_jql', '編輯 JQL', show=False),
     ]
 
     def __init__(self) -> None:
@@ -84,6 +79,7 @@ class EpicTab(JiraClientMixin, Vertical):
         self._epics_cache: dict[str, list[JiraIssue]] = {}  # project_key -> epics
         # epic_key -> {'start': ..., 'due': ...}（不在裡面表示還不知道）
         self._epic_dates: dict[str, dict[str, date | None]] = {}
+        self._epic_status: dict[str, str] = {}  # epic_key -> status 名稱
 
     def compose(self) -> ComposeResult:
         with Horizontal(id='epic-jql-bar'):
@@ -101,6 +97,7 @@ class EpicTab(JiraClientMixin, Vertical):
         table.add_column('Type', key='type')
         table.add_column('Status', key='status')
         table.add_column('Epic', key='epic')
+        table.add_column('Epic Status', key='epic_status')
         table.add_column('Epic Start', key='epic_start')
         table.add_column('Epic Due', key='epic_due')
         table.add_column('Summary', key='summary')
@@ -189,6 +186,8 @@ class EpicTab(JiraClientMixin, Vertical):
                 value = getattr(epic.fields, attr)
                 dates[field] = value.date() if value else None
             self._epic_dates[epic.key] = dates
+            if epic.fields.status:
+                self._epic_status[epic.key] = epic.fields.status.name
 
     def _on_search_complete(self, issues: list[JiraIssue], truncated: bool, epics: list[JiraIssue]) -> None:
         """搜尋完成"""
@@ -202,7 +201,7 @@ class EpicTab(JiraClientMixin, Vertical):
                 i for i in issues
                 if i.fields.issuetype is None or i.fields.issuetype.hierarchy_level == 0
             ),
-            key=_issue_key_sort_key,
+            key=issue_key_sort_key,
         )
         self._render_table()
 
@@ -230,6 +229,16 @@ class EpicTab(JiraClientMixin, Vertical):
         summary = parent.fields.summary if parent.fields else ''
         return Text(f'{parent.key} {summary}'.strip())
 
+    def _epic_status_cell(self, issue: JiraIssue) -> Text:
+        parent = issue.fields.parent
+        if parent is None:
+            return Text('')
+        status = self._epic_status.get(parent.key)
+        if status is None and parent.fields and parent.fields.status:
+            # 還沒查到 Epic 的完整資料時，退回搜尋結果裡 parent 自帶的 status
+            status = parent.fields.status.name
+        return Text(status) if status else Text('?', style='dim')
+
     def _epic_date_cell(self, issue: JiraIssue, field: str) -> Text:
         parent = issue.fields.parent
         if parent is None:
@@ -255,6 +264,7 @@ class EpicTab(JiraClientMixin, Vertical):
                 fields.issuetype.name if fields.issuetype else '',
                 fields.status.name if fields.status else '',
                 self._epic_cell(issue),
+                self._epic_status_cell(issue),
                 self._epic_date_cell(issue, 'start'),
                 self._epic_date_cell(issue, 'due'),
                 fields.summary,
@@ -343,18 +353,10 @@ class EpicTab(JiraClientMixin, Vertical):
     def _do_load_epics(self, client: JiraClient, project_keys: list[str], target_keys: list[str]) -> None:
         """背景載入指定專案中未完成的 Epic"""
         epics_by_project: dict[str, list[JiraIssue]] = {p: [] for p in project_keys}
-        projects = ', '.join(f'"{p}"' for p in project_keys)
-        jql = f'project in ({projects}) AND hierarchyLevel = 1 AND statusCategory != Done ORDER BY updated DESC'
         try:
-            next_token: str | None = None
-            while True:
-                result = client.search_jql(jql, next_page_token=next_token)
-                for epic in result.issues:
-                    project_key = epic.fields.project.key if epic.fields.project else ''
-                    epics_by_project.setdefault(project_key, []).append(epic)
-                if result.is_last or not result.next_page_token:
-                    break
-                next_token = result.next_page_token
+            for epic in client.search_open_epics(project_keys):
+                project_key = epic.fields.project.key if epic.fields.project else ''
+                epics_by_project.setdefault(project_key, []).append(epic)
         except httpx.HTTPStatusError as e:
             self.app.call_from_thread(
                 self.app.notify,
@@ -380,10 +382,7 @@ class EpicTab(JiraClientMixin, Vertical):
             return
 
         project_keys = sorted({i.fields.project.key for i in targets if i.fields.project})
-        epics = sorted(
-            (epic for p in project_keys for epic in self._epics_cache.get(p, [])),
-            key=_issue_key_sort_key,
-        )
+        epics = [epic for p in project_keys for epic in self._epics_cache.get(p, [])]
 
         current_keys = {i.fields.parent.key if i.fields.parent else None for i in targets}
         current_epic_key = next(iter(current_keys)) if len(current_keys) == 1 else None
