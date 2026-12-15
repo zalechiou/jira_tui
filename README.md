@@ -90,10 +90,13 @@ uv run -m jira_tui
 | 鍵 | 功能 |
 |---|---|
 | `e` / `Enter` | 設定 Epic（有標記時套用到所有已標記的卡） |
+| `S` / `D` | 編輯游標所在卡片的 Epic 的 Start / Due Date（`YYYY-MM-DD`，留空清除） |
 | `space` | 標記/取消標記並移到下一列 |
 | `a` | 全選/取消全選 |
 | `n` | 只顯示沒有 Epic 的卡 |
 | `/` | 編輯 JQL（Enter 搜尋、Esc 離開輸入框） |
+
+`Epic Start` / `Epic Due` 欄顯示該卡 Epic 的日期：未設定與已過期的 Due 會以紅色標示；Start 不能晚於 Due。
 
 Epic 選擇視窗可輸入 key 或 summary 過濾，`↑` `↓` 選擇、`Enter` 確認；候選為卡片所屬專案中未完成的 Epic。
 
