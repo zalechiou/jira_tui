@@ -18,6 +18,7 @@ from .config import JiraClient
 from .renderers.layout import TreeLayout
 from .renderers.timeline import TimelineRenderer
 from .tabs.api import ApiTab
+from .tabs.epic import EpicTab
 from .tabs.jql import JqlTab
 from .tabs.my_issues import MyIssuesTab
 from .tabs.worklog import WorklogTab
@@ -106,6 +107,8 @@ class JiraDashboard(App):
                 yield WorklogTab()
             with TabPane('JQL', id='jql-tab'):
                 yield JqlTab()
+            with TabPane('Epic', id='epic-tab'):
+                yield EpicTab()
         yield Footer()
 
     def __init__(self):
@@ -348,6 +351,8 @@ class JiraDashboard(App):
             self.query_one(JqlTab).run_search()
         elif active_tab == 'worklog-tab':
             self.query_one(WorklogTab).refresh_day()
+        elif active_tab == 'epic-tab':
+            self.query_one(EpicTab).run_search()
 
     def action_decrease_summary_width(self) -> None:
         """縮小 Summary 寬度"""

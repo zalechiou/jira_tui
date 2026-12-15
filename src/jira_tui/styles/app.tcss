@@ -81,6 +81,44 @@ TabbedContent {
     color: $text-muted;
 }
 
+/* Epic Tab */
+#epic-jql-bar {
+    height: 1;
+    padding: 0 1;
+}
+
+#epic-jql-input {
+    height: 1;
+    width: 1fr;
+    border: none;
+    padding: 0 1;
+    background: $primary;
+}
+
+#epic-search-btn {
+    width: auto;
+    min-width: 8;
+    height: 1;
+    margin-left: 1;
+    border: none;
+    padding: 0;
+}
+
+#epic-loading {
+    height: 1fr;
+}
+
+#epic-table {
+    height: 1fr;
+}
+
+#epic-status {
+    height: auto;
+    padding: 0 1;
+    text-align: center;
+    color: $text-muted;
+}
+
 /* My Issues Tab */
 #assignee-bar {
     height: 1;
