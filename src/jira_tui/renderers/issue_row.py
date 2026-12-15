@@ -1,3 +1,4 @@
+# ruff: noqa: DTZ005
 """Issue 行渲染器"""
 
 from datetime import datetime
@@ -52,6 +53,7 @@ class IssueRowRenderer:
         is_expanded: bool = False,
         allow_expand: bool = False,
         external: bool = False,
+        epic: JiraIssue | None = None,
     ) -> Text:
         """渲染 Issue 行
 
@@ -62,6 +64,7 @@ class IssueRowRenderer:
             is_expanded: 是否展開
             allow_expand: 是否允許展開
             external: 是否為外部 issue（不在查詢結果中），會加上 - 標記和 dim 樣式
+            epic: issue 所屬 Epic 的完整資料（用來顯示 Epic Due）；None 表示沒有或未知
         """
         result = Text()
         text_style: Style | str = 'dim' if external else style
@@ -82,6 +85,7 @@ class IssueRowRenderer:
         self._append_spent(result, issue.fields.aggregate_time_spent, style)
         self._append_date(result, issue.fields.start_date, style)
         self._append_date(result, issue.fields.duedate, style)
+        self._append_epic(result, issue, epic, style)
 
         return result
 
@@ -106,10 +110,10 @@ class IssueRowRenderer:
             label = f'{label} ({count})'
         result.append(label, style=style)
 
-        # 對齊計算：讓標題行的內容結束位置對齊到 Issue 行的 Timeline 開始位置
-        # width_before_timeline - EXPAND_WIDTH（因為 expand icon 已經加了）
+        # 對齊計算：讓標題行補到跟 Issue 行一樣寬
+        # content_width - EXPAND_WIDTH（因為 expand icon 已經加了）
         label_width = Text(label).cell_len
-        content_width = self._layout.width_before_timeline(depth) - self._layout.EXPAND_WIDTH
+        content_width = self._layout.content_width(depth) - self._layout.EXPAND_WIDTH
         padding_needed = content_width - label_width
         if padding_needed > 0:
             result.append(' ' * padding_needed, style=style)
@@ -117,12 +121,12 @@ class IssueRowRenderer:
         return result
 
     def render_header(self, *, depth: int) -> Text:
-        """渲染欄位標題行（SP, A/TOEst, Status, Start, Due）"""
+        """渲染欄位標題行（Status, SP, A/TOEst, A/Spent, Start, Due, Epic, Epic Due）"""
         layout = self._layout
         result = Text()
 
-        # 前綴空白：width_before_timeline - fields_width
-        prefix_width = layout.width_before_timeline(depth) - layout.fields_width
+        # 前綴空白：content_width - fields_width
+        prefix_width = layout.content_width(depth) - layout.fields_width
         result.append(' ' * prefix_width)
 
         # 欄位標題
@@ -137,7 +141,9 @@ class IssueRowRenderer:
         if layout.show_dates:
             result.append(f' {"Start":<{layout.DATE_WIDTH}}', style='bold')
             result.append(f' {"Due":<{layout.DATE_WIDTH}}', style='bold')
-        result.append(' ')  # space before timeline
+        if layout.show_epic:
+            result.append(f' {"Epic":<{layout.EPIC_WIDTH}}', style='bold')
+            result.append(f' {"Epic Due":<{layout.EPIC_DUE_WIDTH}}', style='bold')
 
         return result
 
@@ -312,3 +318,52 @@ class IssueRowRenderer:
         else:
             date_str = ''
         result.append(f' {date_str:<{self._layout.DATE_WIDTH}}', style=style)
+
+    @staticmethod
+    def is_epic_parent(issue: JiraIssue) -> bool:
+        """issue 的 parent 是否為 Epic（Sub-task 的 parent 是一般卡，不算）"""
+        parent = issue.fields.parent
+        if parent is None or parent.fields is None or parent.fields.issuetype is None:
+            return False
+        issuetype = parent.fields.issuetype
+        return issuetype.name == 'Epic' or issuetype.hierarchy_level == 1
+
+    def _append_epic(
+        self,
+        result: Text,
+        issue: JiraIssue,
+        epic: JiraIssue | None,
+        style: Style | str = 'dim',
+    ) -> None:
+        """加入 Epic（只顯示 key）與 Epic Due 欄位"""
+        layout = self._layout
+        if not layout.show_epic:
+            return
+        epic_width = layout.EPIC_WIDTH
+        due_width = layout.EPIC_DUE_WIDTH
+
+        if not self.is_epic_parent(issue):
+            result.append(' ' * (1 + epic_width + 1 + due_width), style=style)
+            return
+
+        parent = issue.fields.parent
+        assert parent is not None
+        label, cell_len = self._truncate_text(parent.key, epic_width)
+        result.append(' ' + label + ' ' * (epic_width - cell_len), style=style)
+
+        base_style = Style.parse(style) if isinstance(style, str) else (style or Style())
+        alert_style = base_style + Style.parse('bold red')
+        if epic is None:
+            # 沒拿到 Epic 的完整資料，不知道 due
+            due_text, due_style = '', style
+        elif epic.fields.duedate is None:
+            due_text, due_style = '未設定', alert_style
+        else:
+            due = epic.fields.duedate
+            due_text = due.strftime('%Y-%m-%d')
+            status_category = epic.fields.status.status_category if epic.fields.status else None
+            is_done = status_category is not None and status_category.key == 'done'
+            overdue = not is_done and due.date() < datetime.now().date()
+            due_style = alert_style if overdue else style
+        padding = due_width - Text(due_text).cell_len
+        result.append(' ' + due_text + ' ' * padding, style=due_style)

@@ -19,7 +19,6 @@ from ..models import JiraIssue
 from ..models import JiraUser
 from ..renderers.issue_row import IssueRowRenderer
 from ..renderers.layout import TreeLayout
-from ..renderers.timeline import TimelineRenderer
 from ..screens.user_select import UserSelectScreen
 from ..widgets.tree import JiraNodeType
 from ..widgets.tree import JiraTree
@@ -37,7 +36,6 @@ class MyIssuesTab(JiraClientMixin, Vertical):
         self._selected_display = ''
         self._users_loaded = False
         self._layout = TreeLayout(summary_width=50)
-        self._timeline = TimelineRenderer(width=21)
         self._switch_tab_on_load = False  # 載入完成後是否切換到此 tab
 
     def compose(self) -> ComposeResult:
@@ -46,7 +44,7 @@ class MyIssuesTab(JiraClientMixin, Vertical):
             yield Static(' assignee: ', id='assignee-label')
             yield Static(self._selected_display, id='assignee-value')
         yield Static(id='breadcrumb', classes='hidden')
-        yield Static(id='timeline-header', classes='hidden')
+        yield Static(id='columns-header', classes='hidden')
         yield LoadingIndicator(id='my-issues-loading')
         yield Vertical(id='my-issues-container', classes='hidden')
 
@@ -95,44 +93,31 @@ class MyIssuesTab(JiraClientMixin, Vertical):
         """縮小 Summary 寬度"""
         if self._layout.summary_width > 20:
             self._layout.summary_width -= 1
-            self._update_all_tables_summary_width()
+            self.refresh_layout()
 
     def increase_summary_width(self) -> None:
         """放大 Summary 寬度"""
         if self._layout.summary_width < 100:
             self._layout.summary_width += 1
-            self._update_all_tables_summary_width()
+            self.refresh_layout()
 
-    def _update_all_tables_summary_width(self) -> None:
-        """更新所有 JiraTree 的 Summary 欄位寬度（layout 已更新）"""
+    def refresh_layout(self) -> None:
+        """欄位配置變動後，重繪所有 JiraTree 與欄位標題"""
         for tree in self.query(JiraTree):
             tree._invalidate()
-        self._update_timeline_header()
+        self._update_columns_header()
 
-    def _update_timeline_header(self, scroll_offset: int = 0) -> None:
-        """更新 Timeline header 顯示"""
+    def _update_columns_header(self) -> None:
+        """更新欄位標題列"""
         try:
-            header_widget = self.query_one('#timeline-header', Static)
+            header_widget = self.query_one('#columns-header', Static)
         except Exception:
             return
 
-        # 使用 IssueRowRenderer 產生 header
         renderer = IssueRowRenderer(layout=self._layout)
-
         result = Text(' ' * self._layout.max_guide_width)
         result.append_text(renderer.render_header(depth=self._layout.MAX_DEPTH))
-        result.append_text(self._timeline.format_header(scroll_offset))
-
         header_widget.update(result)
-
-    def update_timeline_width(self, width: int) -> None:
-        """更新 Timeline 寬度"""
-        self._timeline.width = width
-        self._update_timeline_header()
-
-    def set_timeline_offset(self, offset: int) -> None:
-        """設定 Timeline 捲動偏移"""
-        self._update_timeline_header(offset)
 
     def start_loading(self) -> None:
         """開始載入資料"""
@@ -200,12 +185,12 @@ class MyIssuesTab(JiraClientMixin, Vertical):
         self._users_loaded = True
 
     def _hide_loading(self) -> None:
-        """隱藏載入指示器，顯示容器和 timeline header"""
+        """隱藏載入指示器，顯示容器和欄位標題"""
         self.query_one('#my-issues-loading', LoadingIndicator).add_class('hidden')
         self.query_one('#my-issues-container', Vertical).remove_class('hidden')
         self.query_one('#breadcrumb', Static).remove_class('hidden')
-        self.query_one('#timeline-header', Static).remove_class('hidden')
-        self._update_timeline_header()
+        self.query_one('#columns-header', Static).remove_class('hidden')
+        self.refresh_layout()
 
     def _update_assignee_display(self) -> None:
         """更新 assignee 顯示"""
@@ -309,13 +294,9 @@ class MyIssuesTab(JiraClientMixin, Vertical):
         container = self.query_one('#my-issues-container', Vertical)
         container.remove_children()
 
-        # 同步 timeline 設定
-        self._timeline.width = self.app.timeline_width  # pyright: ignore[reportAttributeAccessIssue]
-
         if issues:
             tree = JiraTree(
                 layout=self._layout,
-                timeline_width=self.app.timeline_width,  # pyright: ignore[reportAttributeAccessIssue]
                 jira_host=self.config.host,
             )
             tree.load_issues(issues, external_parents=external_parents or [], group_by_project=True)

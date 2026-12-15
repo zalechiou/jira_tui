@@ -7,6 +7,7 @@ from datetime import timedelta
 import httpx
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from .models import JiraIssue
 from .models import JiraSearchResult
 from .models import JiraTransition
 from .models import JiraUser
@@ -59,6 +60,21 @@ class JiraClient:
         'customfield_10033', 'aggregatetimeoriginalestimate', 'timeoriginalestimate',
         'aggregatetimeestimate', 'timeestimate', 'aggregatetimespent', 'timespent',
     ])
+
+    def search_open_epics(self, project_keys: list[str]) -> list[JiraIssue]:
+        """取得指定專案中所有未完成的 Epic"""
+        if not project_keys:
+            return []
+        projects = ', '.join(f'"{p}"' for p in project_keys)
+        jql = f'project in ({projects}) AND hierarchyLevel = 1 AND statusCategory != Done ORDER BY updated DESC'
+        epics: list[JiraIssue] = []
+        next_token: str | None = None
+        while True:
+            result = self.search_jql(jql, next_page_token=next_token)
+            epics.extend(result.issues)
+            if result.is_last or not result.next_page_token:
+                return epics
+            next_token = result.next_page_token
 
     def search_jql(
         self,

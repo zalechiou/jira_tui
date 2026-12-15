@@ -8,15 +8,12 @@ from textual import work
 from textual.app import App
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.reactive import reactive
 from textual.widgets import Footer
 from textual.widgets import TabbedContent
 from textual.widgets import TabPane
 
 from .config import Config
 from .config import JiraClient
-from .renderers.layout import TreeLayout
-from .renderers.timeline import TimelineRenderer
 from .tabs.api import ApiTab
 from .tabs.epic import EpicTab
 from .tabs.jql import JqlTab
@@ -30,38 +27,35 @@ class JiraDashboard(App):
 
     CSS_PATH = Path(__file__).parent / 'styles' / 'app.tcss'
 
+    # Footer 只顯示最常用的幾個鍵；其餘 show=False，完整說明在 HelpScreen（按 ?）
     BINDINGS = [
-        ('q', 'quit', '離開'),
-        ('r', 'refresh', '重新整理'),
-        Binding('-', 'decrease_summary_width', '縮小 Summary'),
-        Binding('=', 'increase_summary_width', '放大 Summary'),
-        Binding('[', 'timeline_scroll_left', 'Timeline ←'),
-        Binding(']', 'timeline_scroll_right', 'Timeline →'),
-        Binding('c', 'toggle_siblings', '展開/收合同層'),
-        Binding('C', 'collapse_all', '收合/展開全部'),
-        Binding('p', 'toggle_sp', '顯示/隱藏 SP'),
-        Binding('e', 'toggle_est', '顯示/隱藏 A/TOEst'),
-        Binding('w', 'toggle_spent', '顯示/隱藏 A/Spent'),
-        Binding('s', 'toggle_status', '顯示/隱藏 Status'),
-        Binding('d', 'toggle_dates', '顯示/隱藏 Dates'),
-        Binding('S', 'edit_start_date', '編輯 Start'),
-        Binding('D', 'edit_due_date', '編輯 Due'),
-        Binding('P', 'edit_sp', '編輯 SP'),
-        Binding('E', 'edit_time_estimate', '編輯 Time Est'),
-        Binding('m', 'move_mark', '移動 Issue'),
-        Binding('T', 'edit_status', '編輯 Status'),
-        Binding('l', 'add_worklog', 'Add Worklog'),
+        Binding('S', 'edit_start_date', '設定 Start'),
+        Binding('D', 'edit_due_date', '設定 Due'),
+        Binding('T', 'edit_status', '變更 Status'),
+        Binding('r', 'refresh', '重新整理'),
+        Binding('question_mark', 'show_help', '快捷鍵說明', key_display='?'),
+        Binding('q', 'quit', '離開'),
+        Binding('-', 'decrease_summary_width', '縮小 Summary', show=False),
+        Binding('=', 'increase_summary_width', '放大 Summary', show=False),
+        Binding('c', 'toggle_siblings', '展開/收合同層', show=False),
+        Binding('C', 'collapse_all', '收合/展開全部', show=False),
+        Binding('p', 'toggle_sp', '顯示/隱藏 SP', show=False),
+        Binding('e', 'toggle_est', '顯示/隱藏 A/TOEst', show=False),
+        Binding('w', 'toggle_spent', '顯示/隱藏 A/Spent', show=False),
+        Binding('s', 'toggle_status', '顯示/隱藏 Status', show=False),
+        Binding('d', 'toggle_dates', '顯示/隱藏 Dates', show=False),
+        Binding('g', 'toggle_epic', '顯示/隱藏 Epic', show=False),
+        Binding('G', 'edit_epic', '設定 Epic', show=False),
+        Binding('P', 'edit_sp', '編輯 SP', show=False),
+        Binding('E', 'edit_time_estimate', '編輯 Time Est', show=False),
+        Binding('m', 'move_mark', '移動 Issue', show=False),
+        Binding('l', 'add_worklog', 'Add Worklog', show=False),
     ]
-
-    timeline_scroll_offset: reactive[int] = reactive(0)
-    timeline_width: reactive[int] = reactive(21)  # 會在 on_mount 時根據畫面寬度重新計算
 
     # 只在 my-issues-tab 有效的 actions
     _ISSUES_TAB_ACTIONS = {
         'decrease_summary_width',
         'increase_summary_width',
-        'timeline_scroll_left',
-        'timeline_scroll_right',
         'toggle_siblings',
         'collapse_all',
         'toggle_sp',
@@ -69,12 +63,14 @@ class JiraDashboard(App):
         'toggle_spent',
         'toggle_status',
         'toggle_dates',
+        'toggle_epic',
         'edit_start_date',
         'edit_due_date',
         'edit_sp',
         'edit_time_estimate',
         'move_mark',
         'edit_status',
+        'edit_epic',
         'add_worklog',
     }
     _WORKLOG_TAB_ACTIONS = {
@@ -123,11 +119,6 @@ class JiraDashboard(App):
             user=self.config.user,
             token=self.config.token,
         )
-
-    def on_mount(self) -> None:
-        """App 啟動時初始化"""
-        # 計算初始 timeline 寬度
-        self._update_timeline_width()
 
     # === JiraTree Message Handlers ===
 
@@ -283,6 +274,46 @@ class JiraDashboard(App):
         except Exception as e:
             self.call_from_thread(self.notify, f'變更狀態失敗: {e}', severity='error')
 
+    @on(JiraTree.RequestEpics)
+    def handle_request_epics(self, event: JiraTree.RequestEpics) -> None:
+        """處理取得 Epic 列表請求"""
+        self._do_get_epics(event.issue_key, event.project_key)
+
+    @work(thread=True)
+    def _do_get_epics(self, issue_key: str, project_key: str) -> None:
+        """背景取得專案中未完成的 Epic"""
+        try:
+            client = self._get_jira_client()
+            epics = client.search_open_epics([project_key] if project_key else [])
+            self.call_from_thread(self._show_epic_modal, issue_key, epics)
+        except Exception as e:
+            self.call_from_thread(self.notify, f'取得 Epic 列表失敗: {e}', severity='error')
+
+    def _show_epic_modal(self, issue_key: str, epics: list) -> None:
+        """顯示 Epic 選擇 modal"""
+        for tree in self.query(JiraTree):
+            tree.show_epic_modal(issue_key=issue_key, epics=epics)
+            break  # 只需要一個 tree 處理
+
+    @on(JiraTree.UpdateIssueEpic)
+    def handle_update_issue_epic(self, event: JiraTree.UpdateIssueEpic) -> None:
+        """處理 Epic 更新請求"""
+        self._do_update_issue_epic(event.issue_key, event.epic_key)
+
+    @work(thread=True)
+    def _do_update_issue_epic(self, issue_key: str, epic_key: str | None) -> None:
+        """背景更新 issue 的 Epic（parent）"""
+        try:
+            client = self._get_jira_client()
+            client.update_issue(issue_key, {'parent': {'key': epic_key} if epic_key else None})
+            if epic_key:
+                msg = f'{issue_key} 的 Epic 已設為 {epic_key}'
+            else:
+                msg = f'{issue_key} 的 Epic 已清除'
+            self.call_from_thread(self.notify, msg, timeout=2)
+        except Exception as e:
+            self.call_from_thread(self.notify, f'設定 Epic 失敗: {e}', severity='error')
+
     @on(JiraTree.AddIssueWorklog)
     def handle_add_issue_worklog(self, event: JiraTree.AddIssueWorklog) -> None:
         self._do_add_issue_worklog(
@@ -324,18 +355,18 @@ class JiraDashboard(App):
             pass
 
 
-    def _update_timeline_width(self) -> None:
-        """重新計算並更新 timeline 寬度"""
-        new_width = self._calculate_timeline_width(
-            console_width=self.size.width,
-        )
-        if new_width != self.timeline_width:
-            self.timeline_width = new_width
-
     def action_open_link(self, url: str) -> None:
         """開啟網址"""
         import webbrowser
         webbrowser.open(url)
+
+    def action_show_help(self) -> None:
+        """顯示快捷鍵說明"""
+        from .screens.help import HelpScreen
+
+        if isinstance(self.screen, HelpScreen):
+            return
+        self.push_screen(HelpScreen(active_tab=self.query_one(TabbedContent).active))
 
     def action_switch_to_issues(self) -> None:
         """切換到 Issues Tab"""
@@ -358,83 +389,11 @@ class JiraDashboard(App):
         """縮小 Summary 寬度"""
         if self.query_one(TabbedContent).active == 'my-issues-tab':
             self.query_one(MyIssuesTab).decrease_summary_width()
-            self._update_timeline_width()
 
     def action_increase_summary_width(self) -> None:
         """放大 Summary 寬度"""
         if self.query_one(TabbedContent).active == 'my-issues-tab':
             self.query_one(MyIssuesTab).increase_summary_width()
-            self._update_timeline_width()
-
-    def action_timeline_scroll_left(self) -> None:
-        """Timeline 向左捲動（顯示更早的日期）"""
-        if self.query_one(TabbedContent).active == 'my-issues-tab':
-            self.timeline_scroll_offset -= 1
-
-    def action_timeline_scroll_right(self) -> None:
-        """Timeline 向右捲動"""
-        if self.query_one(TabbedContent).active == 'my-issues-tab':
-            self.timeline_scroll_offset += 1
-
-    def watch_timeline_scroll_offset(self, new_offset: int) -> None:
-        """當 timeline_scroll_offset 變化時，更新所有 JiraTree 的 Timeline"""
-        if self.query_one(TabbedContent).active == 'my-issues-tab':
-            for tree in self.query(JiraTree):
-                tree.set_timeline_offset(new_offset)
-            # 更新 MyIssuesTab 的 timeline header
-            try:
-                my_issues_tab = self.query_one(MyIssuesTab)
-                my_issues_tab.set_timeline_offset(new_offset)
-            except Exception:
-                pass
-
-    def watch_timeline_width(self, new_width: int) -> None:
-        """當 timeline_width 變化時，更新所有 JiraTree 的 Timeline 寬度"""
-        for tree in self.query(JiraTree):
-            tree.update_timeline_width(new_width)
-            tree._invalidate()
-        # 更新 MyIssuesTab 的 timeline header
-        try:
-            my_issues_tab = self.query_one(MyIssuesTab)
-            my_issues_tab.update_timeline_width(new_width)
-        except Exception:
-            pass
-
-    def _calculate_timeline_width(
-        self,
-        *,
-        console_width: int,
-    ) -> int:
-        """根據 console 寬度計算 timeline 寬度"""
-        try:
-            layout = self.query_one(MyIssuesTab)._layout
-        except Exception:
-            layout = TreeLayout()
-        # 額外邊距 (scrollbar, borders, TabbedContent, tree indent, etc.)
-        extra_margin = 15
-        fixed_width = layout.total_fixed_width + extra_margin
-        available = console_width - fixed_width
-        # 對齊到 3 的倍數（每天 3 字元），至少顯示 7 天 (21 字元)
-        chars_per_day = TimelineRenderer.CHARS_PER_DAY
-        days = max(7, available // chars_per_day)
-        return days * chars_per_day
-
-    def on_resize(self, event) -> None:
-        """視窗大小改變時更新 timeline 寬度"""
-        new_width = self._calculate_timeline_width(
-            console_width=self.size.width,
-        )
-        # 強制更新所有 tree 的 timeline 寬度
-        for tree in self.query(JiraTree):
-            tree.update_timeline_width(new_width)
-        # 更新 header
-        try:
-            my_issues_tab = self.query_one(MyIssuesTab)
-            my_issues_tab.update_timeline_width(new_width)
-        except Exception:
-            pass
-        # 更新 reactive 變數
-        self.timeline_width = new_width
 
     def action_toggle_siblings(self) -> None:
         """展開/收合目前同層的所有節點"""
@@ -452,65 +411,39 @@ class JiraDashboard(App):
         for tree in self.query(JiraTree):
             tree.action_collapse_all()
 
-    def action_toggle_sp(self) -> None:
-        """顯示/隱藏 Story Points 欄位"""
+    def _toggle_issues_column(self, name: str) -> None:
+        """切換 Issues 分頁某個欄位的顯示（name 為 TreeLayout 的 show_* 屬性）"""
         if self.query_one(TabbedContent).active != 'my-issues-tab':
             return
 
         my_issues_tab = self.query_one(MyIssuesTab)
-        my_issues_tab._layout.show_sp = not my_issues_tab._layout.show_sp
-        # 重繪所有 tree
-        my_issues_tab._update_all_tables_summary_width()
-        # 更新 timeline 寬度
-        self._update_timeline_width()
+        layout = my_issues_tab._layout
+        setattr(layout, name, not getattr(layout, name))
+        my_issues_tab.refresh_layout()
+
+    def action_toggle_sp(self) -> None:
+        """顯示/隱藏 Story Points 欄位"""
+        self._toggle_issues_column('show_sp')
 
     def action_toggle_est(self) -> None:
         """顯示/隱藏 Original Estimate 欄位"""
-        if self.query_one(TabbedContent).active != 'my-issues-tab':
-            return
-
-        my_issues_tab = self.query_one(MyIssuesTab)
-        my_issues_tab._layout.show_est = not my_issues_tab._layout.show_est
-        # 重繪所有 tree
-        my_issues_tab._update_all_tables_summary_width()
-        # 更新 timeline 寬度
-        self._update_timeline_width()
+        self._toggle_issues_column('show_est')
 
     def action_toggle_spent(self) -> None:
         """顯示/隱藏 Time Spent 欄位"""
-        if self.query_one(TabbedContent).active != 'my-issues-tab':
-            return
-
-        my_issues_tab = self.query_one(MyIssuesTab)
-        my_issues_tab._layout.show_spent = not my_issues_tab._layout.show_spent
-        # 重繪所有 tree
-        my_issues_tab._update_all_tables_summary_width()
-        # 更新 timeline 寬度
-        self._update_timeline_width()
+        self._toggle_issues_column('show_spent')
 
     def action_toggle_status(self) -> None:
         """顯示/隱藏 Status 欄位"""
-        if self.query_one(TabbedContent).active != 'my-issues-tab':
-            return
-
-        my_issues_tab = self.query_one(MyIssuesTab)
-        my_issues_tab._layout.show_status = not my_issues_tab._layout.show_status
-        # 重繪所有 tree
-        my_issues_tab._update_all_tables_summary_width()
-        # 更新 timeline 寬度
-        self._update_timeline_width()
+        self._toggle_issues_column('show_status')
 
     def action_toggle_dates(self) -> None:
         """顯示/隱藏 Dates 欄位"""
-        if self.query_one(TabbedContent).active != 'my-issues-tab':
-            return
+        self._toggle_issues_column('show_dates')
 
-        my_issues_tab = self.query_one(MyIssuesTab)
-        my_issues_tab._layout.show_dates = not my_issues_tab._layout.show_dates
-        # 重繪所有 tree
-        my_issues_tab._update_all_tables_summary_width()
-        # 更新 timeline 寬度
-        self._update_timeline_width()
+    def action_toggle_epic(self) -> None:
+        """顯示/隱藏 Epic / Epic Due 欄位"""
+        self._toggle_issues_column('show_epic')
 
     def action_edit_start_date(self) -> None:
         """編輯 Start Date"""
@@ -559,6 +492,14 @@ class JiraDashboard(App):
 
         for tree in self.query(JiraTree):
             tree.action_edit_status()
+
+    def action_edit_epic(self) -> None:
+        """查看 / 設定 Epic"""
+        if self.query_one(TabbedContent).active != 'my-issues-tab':
+            return
+
+        for tree in self.query(JiraTree):
+            tree.action_edit_epic()
 
     def action_add_worklog(self) -> None:
         """在 Issues 樹上對目前選取的 subtask 新增 worklog。"""
